@@ -14,7 +14,6 @@ from app.slicer import (
     select_variant_url,
     slice_manifest_by_chapters,
 )
-from app.wiim import build_enqueue_command_url, normalize_wiim_host
 
 SAMPLE_TS_MANIFEST = """#EXTM3U
 #EXT-X-VERSION:3
@@ -290,17 +289,3 @@ def test_parse_ytdlp_json_and_direct_url_fallback() -> None:
 def test_parse_hls_manifest_rejects_empty_playlist() -> None:
     with pytest.raises(SlicerError, match="no playable media segments"):
         parse_hls_manifest("#EXTM3U\n#EXT-X-VERSION:3\n", "https://example.com/p.m3u8")
-
-
-def test_wiim_url_helpers() -> None:
-    assert normalize_wiim_host("https://192.168.1.50/") == "192.168.1.50"
-    assert normalize_wiim_host("http://wiim.local") == "wiim.local"
-
-    cmd_url = build_enqueue_command_url(
-        "192.168.1.50",
-        "http://wiim-slicer.example.local/sessions/a1b2c3d4/playlist.m3u",
-    )
-    assert cmd_url == (
-        "https://192.168.1.50/httpapi.asp?command=setPlayerCmd:m3u:play:"
-        "http%3A%2F%2Fwiim-slicer.example.local%2Fsessions%2Fa1b2c3d4%2Fplaylist.m3u"
-    )

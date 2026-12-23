@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -15,7 +16,15 @@ from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.slicer import SlicedSession, SlicerError, build_session_from_url
-from app.wiim import WiimError, enqueue_m3u_playlist
+from app.wiim import (
+    HLS_PROTOCOL_INFO,
+    QueueTrack,
+    WiimError,
+    enqueue_tracks,
+    get_player_status,
+    guess_direct_protocol_info,
+    is_playback_stalled,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,6 +34,7 @@ logger = logging.getLogger("wiim-yt-slicer")
 
 CACHE_TTL_SECONDS = 21600  # 6 hours (matches typical YouTube signed URL lifetime)
 YTDLP_FORMAT = "bestaudio[protocol^=m3u8]/bestaudio"
+PLAYBACK_VERIFY_DELAY_SECONDS = 3.0
 
 
 @dataclass(frozen=True)
@@ -142,6 +152,35 @@ def _validate_http_url(url: str) -> str:
     return cleaned
 
 
+def _build_queue_tracks(
+    session: SlicedSession,
+    public_base_url: str,
+    session_id: str,
+) -> list[QueueTrack]:
+    base = public_base_url.rstrip("/")
+    items: list[QueueTrack] = []
+    for track in session.tracks:
+        if track.direct_url is not None and track.m3u8_content is None:
+            uri = track.direct_url
+            protocol_info = guess_direct_protocol_info(uri)
+        else:
+            uri = f"{base}/sessions/{session_id}/chapters/{track.index}.m3u8"
+            protocol_info = HLS_PROTOCOL_INFO
+        items.append(
+            QueueTrack(
+                index=track.index,
+                uri=uri,
+                title=track.title,
+                artist=session.artist,
+                album=session.video_title,
+                album_art_url=session.thumbnail,
+                duration_seconds=track.duration_seconds,
+                protocol_info=protocol_info,
+            )
+        )
+    return items
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
 
@@ -193,39 +232,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         session_id = cache.generate_session_id()
         public_base = runtime_settings.public_base_url.rstrip("/")
-
-        try:
-            session = await build_session_from_url(
-                url=video_url,
-                session_id=session_id,
-                public_base_url=public_base,
-                ytdlp_format=YTDLP_FORMAT,
-            )
-        except SlicerError as exc:
-            logger.exception("Failed to slice YouTube URL %s", video_url)
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-        cache.set(session_id, session)
         playlist_url = f"{public_base}/sessions/{session_id}/playlist.m3u"
 
-        try:
-            wiim_reply = await enqueue_m3u_playlist(
-                wiim_host=target_wiim,
-                m3u_url=playlist_url,
-            )
-            logger.info(
-                "Enqueued session %s (%d tracks) on %s -> %s",
+        session: SlicedSession | None = None
+        last_stalled = False
+
+        # Up to 2 attempts: if the WiiM accepts UPnP 200 but stays stopped with totlen=0,
+        # re-resolve a fresh YouTube URL once before failing.
+        for attempt in range(2):
+            try:
+                session = await build_session_from_url(
+                    url=video_url,
+                    session_id=session_id,
+                    public_base_url=public_base,
+                    ytdlp_format=YTDLP_FORMAT,
+                )
+            except SlicerError as exc:
+                logger.exception("Failed to slice YouTube URL %s", video_url)
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            cache.set(session_id, session)
+            queue_tracks = _build_queue_tracks(session, public_base, session_id)
+
+            try:
+                mode = await enqueue_tracks(
+                    wiim_host=target_wiim,
+                    tracks=queue_tracks,
+                )
+                logger.info(
+                    "Enqueued session %s (%d tracks) on %s via %s (attempt %d)",
+                    session_id,
+                    len(session.tracks),
+                    target_wiim,
+                    mode,
+                    attempt + 1,
+                )
+            except (WiimError, ValueError) as exc:
+                logger.exception(
+                    "Failed to enqueue session %s on %s", session_id, target_wiim
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"{exc} (playlist ready at {playlist_url})",
+                ) from exc
+
+            if PLAYBACK_VERIFY_DELAY_SECONDS > 0:
+                await asyncio.sleep(PLAYBACK_VERIFY_DELAY_SECONDS)
+            status_payload = await get_player_status(target_wiim)
+            if not is_playback_stalled(status_payload):
+                last_stalled = False
+                break
+
+            last_stalled = True
+            logger.warning(
+                "Playback stalled (status=stop, totlen=0) for session %s on %s (attempt %d)",
                 session_id,
-                len(session.tracks),
                 target_wiim,
-                wiim_reply,
+                attempt + 1,
             )
-        except (WiimError, ValueError) as exc:
-            logger.exception("Failed to enqueue session %s on %s", session_id, target_wiim)
+
+        assert session is not None
+        if last_stalled:
             raise HTTPException(
                 status_code=502,
-                detail=f"{exc} (playlist ready at {playlist_url})",
-            ) from exc
+                detail=(
+                    f"WiiM Amp accepted playback but remained stopped (totlen=0) "
+                    f"after retry (playlist ready at {playlist_url})"
+                ),
+            )
 
         return EnqueueResponse(
             session_id=session_id,

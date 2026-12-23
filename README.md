@@ -10,8 +10,11 @@ Lightweight, containerized HTTP microservice that accepts a YouTube URL, extract
    - Videos without chapters fall back to a single track covering the full video.
    - Non-HLS fallback streams are enqueued directly via their upstream URL.
    - Empty chapter buckets (shorter than any segment boundary) are skipped.
-4. Sends `GET https://<wiim_host>/httpapi.asp?command=setPlayerCmd:m3u:play:<encoded_m3u_url>` (with `verify=False` for WiiM's self-signed TLS cert).
-5. The WiiM Amp fetches `/sessions/{session_id}/playlist.m3u` and each `/sessions/{session_id}/chapters/{index}.m3u8`, streaming audio bytes directly from YouTube.
+4. Enqueues tracks on the WiiM Amp via UPnP (`http://<wiim_host>:49152`) with full `DIDL-Lite` metadata (`dc:title`, `dc:creator`, `upnp:artist`, `upnp:album`, `upnp:albumArtURI` thumbnail, and `res protocolInfo`):
+   - **Single track:** `AVTransport:1` `SetAVTransportURI` + `Play`.
+   - **Multiple chapter tracks:** `PlayQueue:1` `CreateQueue` + `PlayQueueWithIndex` + `SetQueueLoopMode(4)`.
+5. Checks LinkPlay `getPlayerStatus` ~3s after playback starts; if the amp stays at `status="stop"` and `totlen=0`, refreshes the stream URL once and retries before returning an error.
+6. The WiiM Amp fetches `/sessions/{session_id}/chapters/{index}.m3u8` and streams audio bytes directly from YouTube. (The combined `/sessions/{session_id}/playlist.m3u` is also served for debugging or M3U-compatible players.)
 
 ## Configuration
 

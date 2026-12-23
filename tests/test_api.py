@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.main import SessionCache, Settings, create_app
 from app.slicer import parse_hls_manifest, slice_manifest_by_chapters
+from app.wiim import HLS_PROTOCOL_INFO
 
 SAMPLE_MANIFEST = """#EXTM3U
 #EXT-X-VERSION:7
@@ -37,7 +38,7 @@ def test_health_endpoint() -> None:
 
 
 def test_enqueue_serves_m3u_and_chapter_m3u8(monkeypatch) -> None:
-    captured: dict[str, str] = {}
+    captured: dict[str, object] = {}
 
     async def fake_build_session(url, session_id, public_base_url, ytdlp_format):
         captured["url"] = url
@@ -51,18 +52,23 @@ def test_enqueue_serves_m3u_and_chapter_m3u8(monkeypatch) -> None:
             chapters=[],
             video_title="Test Album",
             artist="Test Artist",
-            thumbnail=None,
+            thumbnail="https://i.ytimg.com/vi/test/hq720.jpg",
             public_base_url=public_base_url,
             session_id=session_id,
         )
 
-    async def fake_enqueue_m3u(wiim_host, m3u_url):
+    async def fake_enqueue_tracks(wiim_host, tracks):
         captured["wiim_host"] = wiim_host
-        captured["m3u_url"] = m3u_url
-        return "OK"
+        captured["tracks"] = tracks
+        return "avtransport:play"
 
+    async def fake_status(wiim_host):
+        return {"status": "play", "totlen": "12000"}
+
+    monkeypatch.setattr("app.main.PLAYBACK_VERIFY_DELAY_SECONDS", 0)
     monkeypatch.setattr("app.main.build_session_from_url", fake_build_session)
-    monkeypatch.setattr("app.main.enqueue_m3u_playlist", fake_enqueue_m3u)
+    monkeypatch.setattr("app.main.enqueue_tracks", fake_enqueue_tracks)
+    monkeypatch.setattr("app.main.get_player_status", fake_status)
 
     app = create_app(_make_settings())
     client = TestClient(app)
@@ -85,7 +91,14 @@ def test_enqueue_serves_m3u_and_chapter_m3u8(monkeypatch) -> None:
         {"index": 0, "title": "Test Album", "start_time": 0.0, "end_time": 12.0}
     ]
     assert captured["wiim_host"] == "192.168.1.99"
-    assert captured["m3u_url"] == data["playlist_url"]
+    tracks = captured["tracks"]
+    assert isinstance(tracks, list) and len(tracks) == 1
+    assert tracks[0].title == "Test Album"
+    assert tracks[0].artist == "Test Artist"
+    assert tracks[0].album == "Test Album"
+    assert tracks[0].album_art_url == "https://i.ytimg.com/vi/test/hq720.jpg"
+    assert tracks[0].protocol_info == HLS_PROTOCOL_INFO
+    assert tracks[0].uri == f"http://wiim-slicer.example.local/sessions/{sid}/chapters/0.m3u8"
 
     m3u_resp = client.get(f"/sessions/{sid}/playlist.m3u")
     assert m3u_resp.status_code == 200
@@ -102,6 +115,80 @@ def test_enqueue_serves_m3u_and_chapter_m3u8(monkeypatch) -> None:
 
     assert client.get(f"/sessions/{sid}/chapters/1.m3u8").status_code == 404
     assert client.get("/sessions/nonexistent/playlist.m3u").status_code == 404
+
+
+def test_enqueue_retries_once_when_playback_stalls(monkeypatch) -> None:
+    attempts = {"build": 0, "enqueue": 0}
+    statuses = [
+        {"status": "stop", "totlen": "0"},
+        {"status": "play", "totlen": "12000"},
+    ]
+
+    async def fake_build_session(url, session_id, public_base_url, ytdlp_format):
+        attempts["build"] += 1
+        manifest = parse_hls_manifest(
+            SAMPLE_MANIFEST,
+            base_url="https://rr1.googlevideo.com/playlist.m3u8",
+        )
+        return slice_manifest_by_chapters(
+            manifest=manifest,
+            chapters=[],
+            video_title="Retry Album",
+            artist="Artist",
+            thumbnail=None,
+            public_base_url=public_base_url,
+            session_id=session_id,
+        )
+
+    async def fake_enqueue_tracks(wiim_host, tracks):
+        attempts["enqueue"] += 1
+        return "avtransport:play"
+
+    async def fake_status(wiim_host):
+        return statuses.pop(0)
+
+    monkeypatch.setattr("app.main.PLAYBACK_VERIFY_DELAY_SECONDS", 0)
+    monkeypatch.setattr("app.main.build_session_from_url", fake_build_session)
+    monkeypatch.setattr("app.main.enqueue_tracks", fake_enqueue_tracks)
+    monkeypatch.setattr("app.main.get_player_status", fake_status)
+
+    client = TestClient(create_app(_make_settings()))
+    resp = client.post("/enqueue", json={"url": "https://www.youtube.com/watch?v=retry"})
+    assert resp.status_code == 200
+    assert attempts == {"build": 2, "enqueue": 2}
+
+
+def test_enqueue_returns_502_if_playback_remains_stalled(monkeypatch) -> None:
+    async def fake_build_session(url, session_id, public_base_url, ytdlp_format):
+        manifest = parse_hls_manifest(
+            SAMPLE_MANIFEST,
+            base_url="https://rr1.googlevideo.com/playlist.m3u8",
+        )
+        return slice_manifest_by_chapters(
+            manifest=manifest,
+            chapters=[],
+            video_title="Bad Stream",
+            artist="Artist",
+            thumbnail=None,
+            public_base_url=public_base_url,
+            session_id=session_id,
+        )
+
+    async def fake_enqueue_tracks(wiim_host, tracks):
+        return "avtransport:play"
+
+    async def fake_status(wiim_host):
+        return {"status": "stop", "totlen": "0"}
+
+    monkeypatch.setattr("app.main.PLAYBACK_VERIFY_DELAY_SECONDS", 0)
+    monkeypatch.setattr("app.main.build_session_from_url", fake_build_session)
+    monkeypatch.setattr("app.main.enqueue_tracks", fake_enqueue_tracks)
+    monkeypatch.setattr("app.main.get_player_status", fake_status)
+
+    client = TestClient(create_app(_make_settings()))
+    resp = client.post("/enqueue", json={"url": "https://www.youtube.com/watch?v=dead"})
+    assert resp.status_code == 502
+    assert "totlen=0" in resp.json()["detail"]
 
 
 def test_enqueue_rejects_invalid_url() -> None:
